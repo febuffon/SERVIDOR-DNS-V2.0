@@ -1,0 +1,18 @@
+[Unit]
+Description=DNS Recursivo + Monitoramento (Unbound, ClickHouse, dnstap-collector, Grafana, Zabbix)
+Documentation=file:///opt/dns-stack/README.md
+After=docker.service network-online.target
+Requires=docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=dns
+Group=dns
+WorkingDirectory=/opt/dns-stack
+ExecStart=/opt/dns-stack/start-stack.sh
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

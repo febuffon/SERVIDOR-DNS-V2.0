@@ -1,0 +1,230 @@
+# ============================================================
+# Zabbix - Monitoramento do Servidor DNS (Unbound/ClickHouse/Docker)
+# Servidor: Ubuntu 22.04 | 8 vCPU | 13GB RAM | NVMe
+# Stack: PostgreSQL + Zabbix Server + Zabbix Web (Nginx) + Zabbix Agent2
+# ============================================================
+
+services:
+  zabbix-postgres:
+    image: postgres:16-alpine
+    container_name: zabbix-postgres
+    # "no": a stack do lab fica parada por padrao (ver start-stack.sh secao 5)
+    restart: "no"
+    hostname: zabbix-postgres
+
+    environment:
+      POSTGRES_USER: zabbix
+      POSTGRES_PASSWORD: ${ZABBIX_DB_PASSWORD:-changeme}
+      POSTGRES_DB: zabbix
+
+    volumes:
+      - zabbix-postgres-data:/var/lib/postgresql/data
+
+    networks:
+      - zabbix-net
+
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U zabbix -d zabbix"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+
+    # Prioridade de CPU reduzida: sob disputa, cede para o desktop
+    cpu_shares: 256
+
+    deploy:
+      resources:
+        limits:
+          cpus: "1.5"
+          memory: 1500M
+
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+  zabbix-server:
+    image: zabbix/zabbix-server-pgsql:alpine-7.4-latest
+    container_name: zabbix-server
+    # "no" e proposital: o coletor fica parado por padrao para nao duplicar
+    # consultas SNMP nos equipamentos, que ja sao monitorados pelo
+    # o Zabbix de producao. Suba sob demanda com:
+    #   docker compose start zabbix-server
+    restart: "no"
+    hostname: zabbix-server
+
+    depends_on:
+      zabbix-postgres:
+        condition: service_healthy
+
+    environment:
+      DB_SERVER_HOST: zabbix-postgres
+      POSTGRES_USER: zabbix
+      POSTGRES_PASSWORD: ${ZABBIX_DB_PASSWORD:-changeme}
+      POSTGRES_DB: zabbix
+      # Dimensionado para a config migrada do o Zabbix de producao:
+      # ~125 hosts (SNMP + ICMP),
+      # ~35k itens e NVPS estimado de 164.
+      # O CacheSize guarda TODA a configuracao, inclusive de hosts
+      # desabilitados: com 64M o servidor entrava em loop de restart.
+      ZBX_CACHESIZE: 256M
+      ZBX_HISTORYCACHESIZE: 128M
+      ZBX_VALUECACHESIZE: 128M
+      # Pollers: com 40 ficavam em 100% de uso e a fila passava de 300.
+      # A coleta SNMP e dominada por espera de rede, entao vale usar bem
+      # mais pollers do que nucleos disponiveis.
+      ZBX_STARTPOLLERS: 100
+      ZBX_STARTPOLLERSUNREACHABLE: 20
+      ZBX_STARTPREPROCESSORS: 6
+      ZBX_STARTPINGERS: 15
+      ZBX_STARTTRAPPERS: 5
+      ZBX_STARTDBSYNCERS: 4
+
+    ports:
+      - "10051:10051"
+
+    volumes:
+      - zabbix-server-data:/var/lib/zabbix
+      - ./alertscripts:/usr/lib/zabbix/alertscripts:ro
+
+    networks:
+      - zabbix-net
+
+    healthcheck:
+      test: ["CMD-SHELL", "zabbix_server -R config_cache_reload || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+
+    # Prioridade de CPU reduzida: sob disputa, cede para o desktop
+    cpu_shares: 256
+
+    deploy:
+      resources:
+        limits:
+          cpus: "2"
+          memory: 1800M
+
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "3"
+
+  zabbix-web:
+    image: zabbix/zabbix-web-nginx-pgsql:alpine-7.4-latest
+    container_name: zabbix-web
+    # "no": a stack do lab fica parada por padrao (ver start-stack.sh secao 5)
+    restart: "no"
+    hostname: zabbix-web
+
+    depends_on:
+      zabbix-postgres:
+        condition: service_healthy
+      zabbix-server:
+        condition: service_started
+
+    environment:
+      DB_SERVER_HOST: zabbix-postgres
+      POSTGRES_USER: zabbix
+      POSTGRES_PASSWORD: ${ZABBIX_DB_PASSWORD:-changeme}
+      POSTGRES_DB: zabbix
+      ZBX_SERVER_HOST: zabbix-server
+      ZBX_SERVER_NAME: "Teste-Zbx"
+      PHP_TZ: America/Sao_Paulo
+
+    ports:
+      - "8081:8080"
+
+    networks:
+      - zabbix-net
+
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:8080/"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 512M
+
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+  zabbix-agent:
+    build:
+      context: ./agent-config
+      dockerfile: Dockerfile
+    image: zabbix-agent2-dns:latest
+    container_name: zabbix-agent
+    # "no": a stack do lab fica parada por padrao (ver start-stack.sh secao 5)
+    restart: "no"
+    hostname: dns-01
+
+    # Rede do host: necessario para o unbound-control (127.0.0.1:8953)
+    # e para coletar metricas de containers/host sem NAT
+    network_mode: host
+
+    # Acesso ao socket Docker para monitorar saude dos containers
+    # e ao unbound.conf (control-interface: 127.0.0.1, sem cert) para
+    # o unbound-control instalado dentro desta mesma imagem
+    environment:
+      # ZBX_SERVER_HOST default do entrypoint e "zabbix-server" (hostname do
+      # container zabbix-server na rede bridge), que nao resolve aqui porque
+      # este container roda em network_mode: host (sem DNS interno do
+      # Docker). O entrypoint sempre prefixa ZBX_SERVER_HOST em
+      # ServerActive/Server, entao sem essa var ele tentava resolver
+      # "zabbix-server" e falhava ate cair no fallback 127.0.0.1 da lista.
+      ZBX_SERVER_HOST: 127.0.0.1
+      ZBX_HOSTNAME: dns-01
+      ZBX_PASSIVESERVERS: 172.16.0.0/12
+      ZBX_ACTIVESERVERS: ""
+
+    volumes:
+      - ./agent-config/zabbix_agent2.d/dns_stack.conf:/etc/zabbix/zabbix_agentd.d/dns_stack.conf:ro
+      - ./agent-config/scripts:/etc/zabbix/scripts:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ../unbound/conf/unbound.conf:/etc/unbound/unbound.conf:ro
+    group_add:
+      - "143"
+
+    depends_on:
+      zabbix-server:
+        condition: service_healthy
+
+    healthcheck:
+      test: ["CMD", "zabbix_agent2", "-t", "agent.ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+networks:
+  zabbix-net:
+    driver: bridge
+
+volumes:
+  zabbix-postgres-data:
+  zabbix-server-data:

@@ -1,0 +1,8 @@
+.env
+*/.env
+clickhouse/data/
+clickhouse/logs/
+grafana/data/
+**/*.sock
+**/*.log
+**/backup-scripts/dumps/

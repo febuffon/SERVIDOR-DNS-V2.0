@@ -118,3 +118,7 @@ GROUP BY client_ip ORDER BY nxdomain DESC LIMIT 20;
 | `BATCH_SIZE` | `500` | Linhas por INSERT |
 | `FLUSH_INTERVAL_MS` | `1000` | Intervalo máximo de flush |
 | `DNSTAP_SOCKET` | `/var/dnstap/dnstap.sock` | Socket Unix do dnstap |
+
+## Licença
+
+[MIT](LICENSE): use, modifique e redistribua à vontade, mantendo o aviso de copyright.
